@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+.dvc
+.devcontainer
+.pytest_cache
+__pycache__
+*.pyc
+notebooks
+data
+reports
+tests
+mlruns
+mlruns.db

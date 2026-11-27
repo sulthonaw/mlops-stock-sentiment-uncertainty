@@ -908,3 +908,51 @@ Untuk mensimulasikan dan membuktikan prinsip "Code as a Trigger":
    - Periksa centang hijau pada job `Tahap 1: Automated Testing (pytest)`.
    - Periksa eksekusi `Tahap 2-4: Training, Evaluation & Auto-Registry`.
    - Buka bagian **Summary** pada run tersebut untuk melihat tabel visual metrik evaluasi model dan konfirmasi promosi model ke stage `Staging`.
+
+
+---
+
+## Orkestrasi Layanan dengan Docker Compose
+
+Sistem inferensi model ML dan server pelacakan MLflow telah diorkestrasi menggunakan `docker-compose.yaml` sehingga seluruh layanan dapat dijalankan dengan satu perintah.
+
+### 1. Arsitektur Layanan, Jaringan & Penyimpanan
+- **`mlflow-server`** (Port `5000`): Server MLflow Tracking & Model Registry yang menyimpan metadata dan artefak model pada volume persisten `mlflow-data` (`/mlflow`).
+- **`api-service`** (Port `8000`): Layanan FastAPI (`src/api/app.py`) yang terhubung ke `mlflow-server` melalui *service discovery* (`http://mlflow-server:5000`) untuk memuat model `StockSentimentClassifier` stage `Production`.
+- **Jaringan (`mlops-network`)**: *Custom bridge network* agar kedua kontainer dapat berkomunikasi menggunakan nama layanan.
+- **Volume Persisten (`mlflow-data`)**: Menjamin database tracking (`mlruns.db`) dan artefak model tetap tersimpan meskipun kontainer dimatikan.
+- **Ketergantungan (`depends_on`)**: `api-service` menunggu hingga `mlflow-server` berstatus `healthy` sebelum mulai memuat model.
+
+### 2. Menjalankan Seluruh Sistem (Satu Perintah)
+
+Pastikan **Docker Desktop** sudah berjalan, lalu eksekusi perintah berikut di direktori utama proyek:
+
+```bash
+docker compose up -d --build
+```
+
+### 3. Verifikasi & Pengujian Komunikasi Antar Kontainer
+
+1. **Cek status kontainer yang berjalan:**
+   ```bash
+   docker compose ps
+   ```
+2. **Periksa log `api-service` (memastikan model berhasil ditarik dari `mlflow-server`):**
+   ```bash
+   docker compose logs api-service --tail=30
+   ```
+3. **Uji endpoint API Inferensi:**
+   - Health check:
+     ```bash
+     curl http://localhost:8000/health
+     ```
+   - Prediksi sentimen (atau buka Swagger UI di `http://localhost:8000/docs`):
+     ```bash
+     curl -X POST http://localhost:8000/predict \
+       -H "Content-Type: application/json" \
+       -d '{"texts": ["BBCA cetak laba bersih tertinggi sepanjang masa", "IHSG melemah tajam hari ini"]}'
+     ```
+4. **Menghentikan layanan (data pada volume `mlflow-data` tetap aman):**
+   ```bash
+   docker compose down
+   ```
