@@ -956,3 +956,120 @@ docker compose up -d --build
    ```bash
    docker compose down
    ```
+
+
+---
+
+## Implementasi LK-10: MLflow Model Serving & Horizontal Scaling dengan Docker Compose
+
+Pada tahapan **LK-10**, model terbaik yang berstatus `Production` di MLflow Model Registry dioperasionalkan menjadi layanan REST API dan diskalakan secara horizontal (*horizontal scaling*) dengan mekanisme replikasi di Docker Compose.
+
+### 1. Verifikasi Model Status Production
+Pastikan model `StockSentimentClassifier` versi 2 berstatus `Production` pada registry `sqlite:///mlruns.db`:
+```bash
+python src/models/registry_manager.py --action status
+```
+
+### 2. Model Serving Lokal (`mlflow models serve`)
+
+Jalankan server REST API bawaan MLflow untuk melayani model `Production` secara lokal di port `5001`:
+
+```bash
+# Windows PowerShell:
+$env:MLFLOW_TRACKING_URI="sqlite:///mlruns.db"
+python -m mlflow models serve -m "models:/StockSentimentClassifier/Production" -p 5001 --env-manager local
+
+# Linux / macOS / GitHub Codespaces (Bash):
+export MLFLOW_TRACKING_URI=sqlite:///mlruns.db
+mlflow models serve -m "models:/StockSentimentClassifier/Production" -p 5001 --env-manager local
+```
+
+#### Uji Coba Endpoint MLflow (`/invocations` & `/ping`)
+Di terminal terpisah, kirim permintaan prediksi menggunakan `curl` atau skrip verifikasi [`scripts/test_model_serving.py`](scripts/test_model_serving.py):
+
+```bash
+# Cek kesiapan server (/ping)
+curl http://127.0.0.1:5001/ping
+
+# Kirim permintaan prediksi (/invocations)
+curl -X POST http://127.0.0.1:5001/invocations \
+  -H "Content-Type: application/json" \
+  -d '{"inputs": ["BBCA mencatatkan rekor laba bersih tertinggi sepanjang sejarah", "Saham TLKM anjlok parah menembus support psikologis"]}'
+```
+
+**Contoh Output Respons JSON:**
+```json
+{"predictions": ["Positive", "Negative"]}
+```
+
+Atau jalankan skrip pengujian otomatis:
+```bash
+python scripts/test_model_serving.py --mode mlflow --port 5001
+```
+
+### 3. Kontainerisasi Model (`mlflow models build-docker`)
+
+Untuk membungkus model MLflow menjadi Docker Image mandiri yang siap dijalankan di berbagai lingkungan:
+
+```bash
+# Linux / macOS / Codespaces:
+export MLFLOW_TRACKING_URI=sqlite:///mlruns.db
+mlflow models build-docker -m "models:/StockSentimentClassifier/Production" -n "stock-sentiment-mlflow" --env-manager local
+
+# Windows PowerShell:
+$env:MLFLOW_TRACKING_URI="sqlite:///mlruns.db"
+python -m mlflow models build-docker -m "models:/StockSentimentClassifier/Production" -n "stock-sentiment-mlflow" --env-manager local
+
+# Menjalankan kontainer hasil build (port container default 8080 -> host 5001):
+docker run -d --name sentiment-mlflow-container -p 5001:8080 stock-sentiment-mlflow
+```
+
+### 4. Simulasi Horizontal Scaling pada Docker Compose (`deploy: replicas: 3`)
+
+File [`docker-compose.yaml`](docker-compose.yaml) telah disesuaikan agar mendukung replikasi horizontal pada layanan `api-service`:
+- Menghapus `container_name` statis pada `api-service` agar Docker Compose dapat menghasilkan 3 instansi unik secara otomatis (`api-service-1`, `api-service-2`, `api-service-3`).
+- Menerapkan blok `deploy: replicas: 3` dengan batasan sumber daya (`cpus: "1.5"`, `memory: 1G`).
+- Menggunakan rentang port `"8000-8010:8000"` agar ketiga replika (dan penambahan replika dinamis hingga 11 instansi) dapat berjalan paralel tanpa bentrok port host.
+
+#### Menjalankan & Memverifikasi 3 Replika
+```bash
+# Bangun dan jalankan mlflow-server beserta 3 replika api-service:
+docker compose up -d --build
+
+# Verifikasi seluruh replika berjalan dengan status Up / healthy:
+docker compose ps
+```
+
+#### Cara Mengakses Endpoint API pada Tiap Replika
+Karena rentang port dipetakan ke `8000-8010`, masing-masing replika dapat diakses melalui port host berurutan (`8000`, `8001`, `8002`):
+
+```bash
+# Health check masing-masing replika:
+curl http://localhost:8000/health
+curl http://localhost:8001/health
+curl http://localhost:8002/health
+
+# Prediksi via REST API FastAPI (contoh ke Replika 1, port 8000):
+curl -X POST http://localhost:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{"texts": ["BBCA cetak rekor laba bersih tertinggi", "Saham TLKM anjlok parah"], "clean_text": true}'
+
+# Pengujian otomatis ke ketiga replika sekaligus:
+python scripts/test_model_serving.py --mode compose --ports 8000 8001 8002
+```
+> Dokumentasi interaktif Swagger UI juga tersedia di `http://localhost:8000/docs`.
+
+### 5. Cara Menambah / Mengurangi Jumlah Replika Secara Dinamis
+
+Untuk menangani lonjakan trafik atau menurunkan kapasitas tanpa mematikan keseluruhan sistem (*zero-reconfiguration scaling*), gunakan flag `--scale` pada `docker compose up`:
+
+```bash
+# Scale up dari 3 menjadi 5 replika secara dinamis:
+docker compose up -d --scale api-service=5 --no-recreate
+
+# Cek daftar kontainer setelah scale up:
+docker compose ps
+
+# Scale down kembali menjadi 2 replika:
+docker compose up -d --scale api-service=2 --no-recreate
+```
